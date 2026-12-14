@@ -1,137 +1,185 @@
-using FurniqApi.Models.DTOs;
-using FurniqApi.Models;
-using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using valami_01.Helpers;
+using valami_01.Modells;
+using valami_01.Modells.DTOs;
 
-namespace FurniqApi.Controllers;
+namespace valami_01.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
-public class UserController(FurniqContext db) : ControllerBase
+public class UserController : ControllerBase
 {
-    private static readonly PasswordHasher<User> Hasher = new();
+    private static readonly string[] Roles = { "user", "admin" };
+    private readonly FurniqContext _db;
 
+    public UserController(FurniqContext db) => _db = db;
+
+    /// <summary>All users. Optional filters: ?role=admin&amp;search=anna</summary>
     [HttpGet]
-    public async Task<ActionResult<List<UserDto>>> GetAll([FromQuery] string? search, [FromQuery] string? role) =>
-        await db.Users.AsNoTracking()
-            .Where(u => string.IsNullOrWhiteSpace(search) || u.Name.Contains(search) || u.Email.Contains(search))
-            .Where(u => string.IsNullOrWhiteSpace(role) || u.Role == role)
-            .OrderBy(u => u.Name).Select(Projections.User).ToListAsync();
+    public async Task<ActionResult<List<UserDto>>> GetAll([FromQuery] string? role, [FromQuery] string? search)
+    {
+        IQueryable<AppUser> query = _db.Users.AsNoTracking();
 
+        if (!string.IsNullOrWhiteSpace(role))
+        {
+            var r = role.Trim();
+            query = query.Where(u => u.Role == r);
+        }
+
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var s = search.Trim();
+            query = query.Where(u => u.Name.Contains(s) || u.Email.Contains(s));
+        }
+
+        return await query.OrderBy(u => u.Name).ToUserDto().ToListAsync();
+    }
+
+    /// <summary>One user with addresses and a few counters (profile page).</summary>
     [HttpGet("{id:int}")]
     public async Task<ActionResult<UserDetailDto>> GetById(int id)
     {
-        var u = await db.Users.AsNoTracking().Where(x => x.Id == id)
-            .Select(x => new
-            {
-                x.Id, x.Name, x.Email, x.Phone, x.Role, x.RegistrationDate,
-                Orders = x.Orders.Count(),
-                Spent = x.Orders.Where(o => o.Status != "Cancelled").Sum(o => (decimal?)o.TotalPrice) ?? 0,
-                Reviews = x.Reviews.Count(),
-                Cart = x.Carts.Sum(c => (int?)c.Quantity) ?? 0
-            }).FirstOrDefaultAsync();
-        if (u is null) return NotFound();
+        var user = await _db.Users.AsNoTracking().Where(u => u.Id == id).ToUserDto().FirstOrDefaultAsync();
+        if (user == null) return NotFound(new { message = "User not found." });
 
-        var addresses = await db.Addresses.AsNoTracking().Where(a => a.UserId == id)
-            .OrderByDescending(a => a.IsDefault).Select(Projections.Address).ToListAsync();
+        var addresses = await _db.Addresses.AsNoTracking()
+            .Where(a => a.UserId == id)
+            .OrderByDescending(a => a.IsDefault).ThenBy(a => a.Id)
+            .ToAddressDto().ToListAsync();
 
-        return new UserDetailDto(u.Id, u.Name, u.Email, u.Phone, u.Role, u.RegistrationDate,
-            u.Orders, u.Spent, u.Reviews, u.Cart, addresses);
+        var orders = _db.Orders.AsNoTracking().Where(o => o.UserId == id && o.Status != OrderRules.Cancelled);
+
+        return new UserDetailDto
+        {
+            Id = user.Id,
+            Name = user.Name,
+            Email = user.Email,
+            Phone = user.Phone,
+            Role = user.Role,
+            RegistrationDate = user.RegistrationDate,
+            Addresses = addresses,
+            OrderCount = await orders.CountAsync(),
+            TotalSpent = await orders.SumAsync(o => (decimal?)o.TotalPrice) ?? 0m,
+            ReviewCount = await _db.Reviews.CountAsync(r => r.UserId == id),
+            CartItemCount = await _db.CartItems.Where(c => c.UserId == id).SumAsync(c => (int?)c.Quantity) ?? 0
+        };
     }
 
-    [HttpGet("{id:int}/orders")]
-    public async Task<ActionResult<List<OrderDto>>> GetOrders(int id) =>
-        await db.Orders.AsNoTracking().Where(o => o.UserId == id)
-            .OrderByDescending(o => o.OrderDate).Select(Projections.Order).ToListAsync();
-
-    [HttpGet("{id:int}/reviews")]
-    public async Task<ActionResult<List<ReviewDto>>> GetReviews(int id) =>
-        await db.Reviews.AsNoTracking().Where(r => r.UserId == id)
-            .OrderByDescending(r => r.CreatedAt).Select(Projections.Review).ToListAsync();
-
-    /// <summary>Regisztráció – a jelszó hash-elve kerül az adatbázisba.</summary>
+    /// <summary>Public sign-up. The role is always "user".</summary>
     [HttpPost("register")]
-    public async Task<ActionResult<UserDto>> Register(AddUserDto dto)
+    public Task<ActionResult<UserDto>> Register(AddUserDto dto)
     {
-        if (await db.Users.AnyAsync(u => u.Email == dto.Email))
-            return Conflict(new { message = "Ezzel az e-mail címmel már van regisztráció." });
-
-        var user = new User { Name = dto.Name, Email = dto.Email, Phone = dto.Phone, Role = "user", RegistrationDate = DateTime.Now };
-        user.PasswordHash = Hasher.HashPassword(user, dto.Password);
-        db.Users.Add(user);
-        await db.SaveChangesAsync();
-
-        var result = await db.Users.AsNoTracking().Where(u => u.Id == user.Id).Select(Projections.User).FirstAsync();
-        return CreatedAtAction(nameof(GetById), new { id = user.Id }, result);
+        dto.Role = "user";
+        return CreateInternal(dto);
     }
 
-    /// <summary>Bejelentkezés. A mintaadatok sima szöveges jelszavait is elfogadja, és első belépéskor átalakítja hash-sé.</summary>
+    /// <summary>Admin creates a user (can choose the role).</summary>
+    [HttpPost]
+    public Task<ActionResult<UserDto>> Create(AddUserDto dto) => CreateInternal(dto);
+
+    private async Task<ActionResult<UserDto>> CreateInternal(AddUserDto dto)
+    {
+        var email = dto.Email.Trim();
+        var role = string.IsNullOrWhiteSpace(dto.Role) ? "user" : dto.Role.Trim().ToLowerInvariant();
+
+        if (!Roles.Contains(role)) return BadRequest(new { message = "Role must be 'user' or 'admin'." });
+        if (await _db.Users.AnyAsync(u => u.Email == email))
+            return Conflict(new { message = "This email address is already registered." });
+
+        var user = new AppUser
+        {
+            Name = dto.Name.Trim(),
+            Email = email,
+            PasswordHash = PasswordHelper.Hash(dto.Password),
+            Phone = dto.Phone?.Trim(),
+            Role = role,
+            RegistrationDate = DateTime.Now
+        };
+
+        _db.Users.Add(user);
+        await _db.SaveChangesAsync();
+
+        return CreatedAtAction(nameof(GetById), new { id = user.Id }, user.ToDto());
+    }
+
+    /// <summary>Checks email + password and returns the user (there is no token yet).</summary>
     [HttpPost("login")]
     public async Task<ActionResult<UserDto>> Login(LoginDto dto)
     {
-        var user = await db.Users.FirstOrDefaultAsync(u => u.Email == dto.Email);
-        if (user is null || !VerifyPassword(user, dto.Password))
-            return Unauthorized(new { message = "Hibás e-mail vagy jelszó." });
+        var email = dto.Email.Trim();
+        var user = await _db.Users.FirstOrDefaultAsync(u => u.Email == email);
 
-        if (user.PasswordHash == dto.Password) // régi, hash nélküli jelszó -> frissítés
+        if (user == null || !PasswordHelper.Verify(dto.Password, user.PasswordHash))
+            return Unauthorized(new { message = "Invalid email or password." });
+
+        // old seed users still have a plain text password -> upgrade to a hash now
+        if (!PasswordHelper.IsHashed(user.PasswordHash))
         {
-            user.PasswordHash = Hasher.HashPassword(user, dto.Password);
-            await db.SaveChangesAsync();
+            user.PasswordHash = PasswordHelper.Hash(dto.Password);
+            await _db.SaveChangesAsync();
         }
-        return new UserDto(user.Id, user.Name, user.Email, user.Phone, user.Role, user.RegistrationDate);
+
+        return user.ToDto();
     }
 
     [HttpPut("{id:int}")]
-    public async Task<IActionResult> Update(int id, UpdateUserDto dto)
+    public async Task<ActionResult<UserDto>> Update(int id, UpdateUserDto dto)
     {
-        var user = await db.Users.FindAsync(id);
-        if (user is null) return NotFound();
-        if (await db.Users.AnyAsync(u => u.Email == dto.Email && u.Id != id))
-            return Conflict(new { message = "Ez az e-mail cím már foglalt." });
-        user.Name = dto.Name; user.Email = dto.Email; user.Phone = dto.Phone;
-        await db.SaveChangesAsync();
-        return NoContent();
-    }
+        var user = await _db.Users.FindAsync(id);
+        if (user == null) return NotFound(new { message = "User not found." });
 
-    [HttpPut("{id:int}/role")]
-    public async Task<IActionResult> ChangeRole(int id, ChangeRoleDto dto)
-    {
-        var user = await db.Users.FindAsync(id);
-        if (user is null) return NotFound();
-        user.Role = dto.Role;
-        await db.SaveChangesAsync();
-        return NoContent();
+        if (dto.Email != null)
+        {
+            var email = dto.Email.Trim();
+            if (await _db.Users.AnyAsync(u => u.Email == email && u.Id != id))
+                return Conflict(new { message = "This email address is already registered." });
+            user.Email = email;
+        }
+
+        if (dto.Role != null)
+        {
+            var role = dto.Role.Trim().ToLowerInvariant();
+            if (!Roles.Contains(role)) return BadRequest(new { message = "Role must be 'user' or 'admin'." });
+            user.Role = role;
+        }
+
+        if (dto.Name != null) user.Name = dto.Name.Trim();
+        if (dto.Phone != null) user.Phone = dto.Phone.Trim();
+
+        await _db.SaveChangesAsync();
+        return user.ToDto();
     }
 
     [HttpPut("{id:int}/password")]
     public async Task<IActionResult> ChangePassword(int id, ChangePasswordDto dto)
     {
-        var user = await db.Users.FindAsync(id);
-        if (user is null) return NotFound();
-        if (!VerifyPassword(user, dto.OldPassword)) return BadRequest(new { message = "A régi jelszó hibás." });
-        user.PasswordHash = Hasher.HashPassword(user, dto.NewPassword);
-        await db.SaveChangesAsync();
+        var user = await _db.Users.FindAsync(id);
+        if (user == null) return NotFound(new { message = "User not found." });
+
+        if (!PasswordHelper.Verify(dto.CurrentPassword, user.PasswordHash))
+            return BadRequest(new { message = "The current password is wrong." });
+
+        user.PasswordHash = PasswordHelper.Hash(dto.NewPassword);
+        await _db.SaveChangesAsync();
         return NoContent();
     }
 
+    /// <summary>
+    /// Deletes a user (and their addresses, cart and reviews). Users with orders can not be deleted,
+    /// otherwise the order history would disappear too.
+    /// </summary>
     [HttpDelete("{id:int}")]
     public async Task<IActionResult> Delete(int id)
     {
-        var user = await db.Users.FindAsync(id);
-        if (user is null) return NotFound();
-        db.Users.Remove(user); // a címek, kosár, rendelések, vélemények is törlődnek (CASCADE)
-        await db.SaveChangesAsync();
-        return NoContent();
-    }
+        var user = await _db.Users.FindAsync(id);
+        if (user == null) return NotFound(new { message = "User not found." });
 
-    private static bool VerifyPassword(User user, string password)
-    {
-        if (user.PasswordHash == password) return true; // seed adatok (pl. 'test123')
-        try
-        {
-            return Hasher.VerifyHashedPassword(user, user.PasswordHash, password) != PasswordVerificationResult.Failed;
-        }
-        catch (FormatException) { return false; }
+        if (await _db.Orders.AnyAsync(o => o.UserId == id))
+            return Conflict(new { message = "This user has orders and can not be deleted." });
+
+        _db.Users.Remove(user);
+        await _db.SaveChangesAsync();
+        return NoContent();
     }
 }

@@ -1,109 +1,125 @@
-using FurniqApi.Models.DTOs;
-using FurniqApi.Models;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using valami_01.Helpers;
+using valami_01.Modells;
+using valami_01.Modells.DTOs;
 
-namespace FurniqApi.Controllers;
+namespace valami_01.Controllers;
 
 [ApiController]
-[Route("api/users/{userId:int}/cart")]
-public class CartController(FurniqContext db) : ControllerBase
+[Route("api/[controller]")]
+public class CartController : ControllerBase
 {
-    [HttpGet]
-    public async Task<ActionResult<CartDto>> Get(int userId)
+    private readonly FurniqContext _db;
+
+    public CartController(FurniqContext db) => _db = db;
+
+    /// <summary>The whole cart of a user with totals (cart page).</summary>
+    [HttpGet("user/{userId:int}")]
+    public async Task<ActionResult<CartSummaryDto>> GetCart(int userId)
     {
-        if (!await db.Users.AnyAsync(u => u.Id == userId)) return NotFound(new { message = "Nincs ilyen felhasználó." });
-        return await BuildCart(userId);
+        if (!await _db.Users.AnyAsync(u => u.Id == userId)) return NotFound(new { message = "User not found." });
+        return await BuildSummaryAsync(userId);
     }
 
-    /// <summary>Termék kosárba tétele. Ha már benne van, a mennyiség összeadódik.</summary>
+    /// <summary>Number of pieces in the cart (header badge).</summary>
+    [HttpGet("user/{userId:int}/count")]
+    public async Task<IActionResult> GetCount(int userId)
+    {
+        var count = await _db.CartItems.Where(c => c.UserId == userId).SumAsync(c => (int?)c.Quantity) ?? 0;
+        return Ok(new { userId, count });
+    }
+
+    /// <summary>Add a product. If it is already in the cart the quantity is increased.</summary>
     [HttpPost]
-    public async Task<ActionResult<CartDto>> Add(int userId, AddCartDto dto)
+    public async Task<ActionResult<CartSummaryDto>> Add(AddToCartDto dto)
     {
-        if (!await db.Users.AnyAsync(u => u.Id == userId)) return NotFound(new { message = "Nincs ilyen felhasználó." });
-        var product = await db.Products.FindAsync(dto.ProductId);
-        if (product is null || product.Active != true) return NotFound(new { message = "Nincs ilyen termék." });
+        if (!await _db.Users.AnyAsync(u => u.Id == dto.UserId))
+            return BadRequest(new { message = "User not found." });
 
-        var item = await db.Carts.FirstOrDefaultAsync(c => c.UserId == userId && c.ProductId == dto.ProductId);
-        var newQty = (item?.Quantity ?? 0) + dto.Quantity;
-        if (newQty > product.Stock) return BadRequest(new { message = $"Nincs elég készlet (elérhető: {product.Stock})." });
+        var product = await _db.Products.AsNoTracking().FirstOrDefaultAsync(p => p.Id == dto.ProductId);
+        if (product == null || product.Active != true)
+            return BadRequest(new { message = "Product not found or not available." });
 
-        if (item is null)
-            db.Carts.Add(new Cart { UserId = userId, ProductId = dto.ProductId, Quantity = dto.Quantity, AddedAt = DateTime.Now });
+        var item = await _db.CartItems.FirstOrDefaultAsync(c => c.UserId == dto.UserId && c.ProductId == dto.ProductId);
+        var newQuantity = (item?.Quantity ?? 0) + dto.Quantity;
+
+        if (newQuantity > product.Stock)
+            return BadRequest(new { message = $"Only {product.Stock} piece(s) of '{product.Name}' in stock." });
+
+        if (item == null)
+        {
+            _db.CartItems.Add(new CartItem
+            {
+                UserId = dto.UserId,
+                ProductId = dto.ProductId,
+                Quantity = newQuantity,
+                AddedAt = DateTime.Now
+            });
+        }
         else
-            item.Quantity = newQty;
+        {
+            item.Quantity = newQuantity;
+            item.AddedAt = DateTime.Now;
+        }
 
-        await db.SaveChangesAsync();
-        return await BuildCart(userId);
+        await _db.SaveChangesAsync();
+        return await BuildSummaryAsync(dto.UserId);
     }
 
-    [HttpPut("{cartId:int}")]
-    public async Task<ActionResult<CartDto>> UpdateQuantity(int userId, int cartId, UpdateCartDto dto)
+    /// <summary>Set the quantity of one cart line.</summary>
+    [HttpPut("{id:int}")]
+    public async Task<ActionResult<CartSummaryDto>> UpdateQuantity(int id, UpdateCartItemDto dto)
     {
-        var item = await db.Carts.Include(c => c.Product).FirstOrDefaultAsync(c => c.Id == cartId && c.UserId == userId);
-        if (item is null) return NotFound();
-        if (dto.Quantity > item.Product!.Stock) return BadRequest(new { message = $"Nincs elég készlet (elérhető: {item.Product.Stock})." });
+        var item = await _db.CartItems.Include(c => c.Product).FirstOrDefaultAsync(c => c.Id == id);
+        if (item == null) return NotFound(new { message = "Cart item not found." });
+
+        if (dto.Quantity > item.Product.Stock)
+            return BadRequest(new { message = $"Only {item.Product.Stock} piece(s) of '{item.Product.Name}' in stock." });
+
         item.Quantity = dto.Quantity;
-        await db.SaveChangesAsync();
-        return await BuildCart(userId);
+        await _db.SaveChangesAsync();
+        return await BuildSummaryAsync(item.UserId);
     }
 
-    [HttpDelete("{cartId:int}")]
-    public async Task<ActionResult<CartDto>> Remove(int userId, int cartId)
+    /// <summary>Remove one line from the cart. Returns the updated cart.</summary>
+    [HttpDelete("{id:int}")]
+    public async Task<ActionResult<CartSummaryDto>> Remove(int id)
     {
-        var item = await db.Carts.FirstOrDefaultAsync(c => c.Id == cartId && c.UserId == userId);
-        if (item is null) return NotFound();
-        db.Carts.Remove(item);
-        await db.SaveChangesAsync();
-        return await BuildCart(userId);
+        var item = await _db.CartItems.FindAsync(id);
+        if (item == null) return NotFound(new { message = "Cart item not found." });
+
+        var userId = item.UserId;
+        _db.CartItems.Remove(item);
+        await _db.SaveChangesAsync();
+        return await BuildSummaryAsync(userId);
     }
 
-    [HttpDelete]
+    /// <summary>Empty the whole cart.</summary>
+    [HttpDelete("user/{userId:int}")]
     public async Task<IActionResult> Clear(int userId)
     {
-        await db.Carts.Where(c => c.UserId == userId).ExecuteDeleteAsync();
+        var items = await _db.CartItems.Where(c => c.UserId == userId).ToListAsync();
+        _db.CartItems.RemoveRange(items);
+        await _db.SaveChangesAsync();
         return NoContent();
     }
 
-    /// <summary>Fizetés: a kosár tételeiből rendelések lesznek, a készlet csökken, a kosár kiürül (egy tranzakcióban).</summary>
-    [HttpPost("checkout")]
-    public async Task<ActionResult<List<OrderDto>>> Checkout(int userId, CheckoutDto dto)
+    private async Task<CartSummaryDto> BuildSummaryAsync(int userId)
     {
-        var items = await db.Carts.Include(c => c.Product).Where(c => c.UserId == userId).ToListAsync();
-        if (items.Count == 0) return BadRequest(new { message = "A kosár üres." });
+        var items = await _db.CartItems.AsNoTracking()
+            .Where(c => c.UserId == userId)
+            .OrderByDescending(c => c.AddedAt).ThenByDescending(c => c.Id)
+            .ToCartItemDto().ToListAsync();
 
-        foreach (var c in items)
-            if (c.Product is null || c.Product.Active != true || c.Product.Stock < c.Quantity)
-                return BadRequest(new { message = $"Nincs elég készlet ehhez: {c.Product?.Name ?? "ismeretlen termék"}." });
-
-        await using var tx = await db.Database.BeginTransactionAsync();
-        var now = DateTime.Now;
-        var orders = new List<Order>();
-        foreach (var c in items)
+        return new CartSummaryDto
         {
-            c.Product!.Stock -= c.Quantity;
-            orders.Add(new Order
-            {
-                UserId = userId, ProductId = c.ProductId, Quantity = c.Quantity, UnitPrice = c.Product.Price,
-                TotalPrice = c.Product.Price * c.Quantity, OrderDate = now, Status = "Processing",
-                PaymentMethod = dto.PaymentMethod, ShippingMethod = dto.ShippingMethod
-            });
-        }
-        db.Orders.AddRange(orders);
-        db.Carts.RemoveRange(items);
-        await db.SaveChangesAsync();
-        await tx.CommitAsync();
-
-        var ids = orders.Select(o => o.Id).ToList();
-        return await db.Orders.AsNoTracking().Where(o => ids.Contains(o.Id)).Select(Projections.Order).ToListAsync();
-    }
-
-    private async Task<CartDto> BuildCart(int userId)
-    {
-        var items = await db.Carts.AsNoTracking().Where(c => c.UserId == userId)
-            .Select(c => new CartItemDto(c.Id, c.ProductId, c.Product!.Name, c.Product.ImageUrl, c.Product.Price,
-                c.Quantity, c.Product.Price * c.Quantity, c.Product.Stock))
-            .ToListAsync();
-        return new CartDto(userId, items, items.Sum(i => i.Quantity), items.Sum(i => i.LineTotal));
+            UserId = userId,
+            Items = items,
+            DistinctItems = items.Count,
+            ItemCount = items.Sum(i => i.Quantity),
+            Total = items.Sum(i => i.LineTotal),
+            CanCheckout = items.Count > 0 && items.All(i => i.Available)
+        };
     }
 }

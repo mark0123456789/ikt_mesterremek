@@ -1,86 +1,144 @@
-using FurniqApi.Models.DTOs;
-using FurniqApi.Models;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using valami_01.Helpers;
+using valami_01.Modells;
+using valami_01.Modells.DTOs;
 
-namespace FurniqApi.Controllers;
+namespace valami_01.Controllers;
 
 [ApiController]
-[Route("api")]
-public class AddressController(FurniqContext db) : ControllerBase
+[Route("api/[controller]")]
+public class AddressController : ControllerBase
 {
-    [HttpGet("users/{userId:int}/addresses")]
-    public async Task<ActionResult<List<AddressDto>>> GetForUser(int userId) =>
-        await db.Addresses.AsNoTracking().Where(a => a.UserId == userId)
-            .OrderByDescending(a => a.IsDefault).ThenBy(a => a.Id).Select(Projections.Address).ToListAsync();
+    private readonly FurniqContext _db;
 
-    [HttpGet("addresses/{id:int}")]
+    public AddressController(FurniqContext db) => _db = db;
+
+    /// <summary>Addresses of one user, default address first.</summary>
+    [HttpGet("user/{userId:int}")]
+    public async Task<ActionResult<List<AddressDto>>> GetByUser(int userId)
+    {
+        if (!await _db.Users.AnyAsync(u => u.Id == userId)) return NotFound(new { message = "User not found." });
+
+        return await _db.Addresses.AsNoTracking()
+            .Where(a => a.UserId == userId)
+            .OrderByDescending(a => a.IsDefault).ThenBy(a => a.Id)
+            .ToAddressDto().ToListAsync();
+    }
+
+    [HttpGet("user/{userId:int}/default")]
+    public async Task<ActionResult<AddressDto>> GetDefault(int userId)
+    {
+        var address = await _db.Addresses.AsNoTracking()
+            .Where(a => a.UserId == userId)
+            .OrderByDescending(a => a.IsDefault).ThenBy(a => a.Id)
+            .ToAddressDto().FirstOrDefaultAsync();
+
+        if (address == null) return NotFound(new { message = "This user has no address." });
+        return address;
+    }
+
+    [HttpGet("{id:int}")]
     public async Task<ActionResult<AddressDto>> GetById(int id)
     {
-        var a = await db.Addresses.AsNoTracking().Where(x => x.Id == id).Select(Projections.Address).FirstOrDefaultAsync();
-        return a is null ? NotFound() : a;
+        var address = await _db.Addresses.AsNoTracking().Where(a => a.Id == id).ToAddressDto().FirstOrDefaultAsync();
+        if (address == null) return NotFound(new { message = "Address not found." });
+        return address;
     }
 
-    /// <summary>Város szerinti keresés (pl. hány címünk van Miskolcon).</summary>
-    [HttpGet("addresses/by-city/{city}")]
-    public async Task<ActionResult<List<AddressDto>>> ByCity(string city) =>
-        await db.Addresses.AsNoTracking().Where(a => a.City == city).Select(Projections.Address).ToListAsync();
-
-    [HttpPost("users/{userId:int}/addresses")]
-    public async Task<ActionResult<AddressDto>> Create(int userId, AddAddressDto dto)
+    [HttpPost]
+    public async Task<ActionResult<AddressDto>> Create(AddAddressDto dto)
     {
-        if (!await db.Users.AnyAsync(u => u.Id == userId)) return NotFound(new { message = "Nincs ilyen felhasználó." });
+        if (!await _db.Users.AnyAsync(u => u.Id == dto.UserId))
+            return BadRequest(new { message = "User not found." });
 
-        var hasAny = await db.Addresses.AnyAsync(a => a.UserId == userId);
-        var makeDefault = dto.IsDefault || !hasAny; // az első cím automatikusan alapértelmezett
-        if (makeDefault) await ClearDefault(userId);
+        var hasAny = await _db.Addresses.AnyAsync(a => a.UserId == dto.UserId);
 
-        var a = new Address
+        var address = new Address
         {
-            UserId = userId, Name = dto.Name, PostalCode = dto.PostalCode, City = dto.City,
-            Street = dto.Street, HouseNumber = dto.HouseNumber, IsDefault = makeDefault
+            UserId = dto.UserId,
+            Name = dto.Name.Trim(),
+            PostalCode = dto.PostalCode.Trim(),
+            City = dto.City.Trim(),
+            Street = dto.Street.Trim(),
+            HouseNumber = dto.HouseNumber.Trim(),
+            IsDefault = dto.IsDefault || !hasAny // the first address is always the default
         };
-        db.Addresses.Add(a);
-        await db.SaveChangesAsync();
-        return CreatedAtAction(nameof(GetById), new { id = a.Id }, new AddressDto(a.Id, a.UserId, a.Name, a.PostalCode, a.City, a.Street, a.HouseNumber, makeDefault));
+
+        if (address.IsDefault == true) await ClearDefaultAsync(dto.UserId, null);
+
+        _db.Addresses.Add(address);
+        await _db.SaveChangesAsync();
+
+        return CreatedAtAction(nameof(GetById), new { id = address.Id }, address.ToDto());
     }
 
-    [HttpPut("addresses/{id:int}")]
-    public async Task<IActionResult> Update(int id, UpdateAddressDto dto)
+    [HttpPut("{id:int}")]
+    public async Task<ActionResult<AddressDto>> Update(int id, UpdateAddressDto dto)
     {
-        var a = await db.Addresses.FindAsync(id);
-        if (a is null) return NotFound();
-        if (dto.IsDefault) await ClearDefault(a.UserId);
-        a.Name = dto.Name; a.PostalCode = dto.PostalCode; a.City = dto.City;
-        a.Street = dto.Street; a.HouseNumber = dto.HouseNumber; a.IsDefault = dto.IsDefault;
-        await db.SaveChangesAsync();
-        return NoContent();
+        var address = await _db.Addresses.FindAsync(id);
+        if (address == null) return NotFound(new { message = "Address not found." });
+
+        if (dto.Name != null) address.Name = dto.Name.Trim();
+        if (dto.PostalCode != null) address.PostalCode = dto.PostalCode.Trim();
+        if (dto.City != null) address.City = dto.City.Trim();
+        if (dto.Street != null) address.Street = dto.Street.Trim();
+        if (dto.HouseNumber != null) address.HouseNumber = dto.HouseNumber.Trim();
+
+        if (dto.IsDefault == true)
+        {
+            await ClearDefaultAsync(address.UserId, address.Id);
+            address.IsDefault = true;
+        }
+
+        await _db.SaveChangesAsync();
+        return address.ToDto();
     }
 
-    [HttpPut("addresses/{id:int}/default")]
-    public async Task<IActionResult> SetDefault(int id)
+    [HttpPut("{id:int}/default")]
+    public async Task<ActionResult<AddressDto>> SetDefault(int id)
     {
-        var a = await db.Addresses.FindAsync(id);
-        if (a is null) return NotFound();
-        await ClearDefault(a.UserId);
-        a.IsDefault = true;
-        await db.SaveChangesAsync();
-        return NoContent();
+        var address = await _db.Addresses.FindAsync(id);
+        if (address == null) return NotFound(new { message = "Address not found." });
+
+        await ClearDefaultAsync(address.UserId, address.Id);
+        address.IsDefault = true;
+        await _db.SaveChangesAsync();
+        return address.ToDto();
     }
 
-    [HttpDelete("addresses/{id:int}")]
+    [HttpDelete("{id:int}")]
     public async Task<IActionResult> Delete(int id)
     {
-        var a = await db.Addresses.FindAsync(id);
-        if (a is null) return NotFound();
-        db.Addresses.Remove(a);
-        await db.SaveChangesAsync();
+        var address = await _db.Addresses.FindAsync(id);
+        if (address == null) return NotFound(new { message = "Address not found." });
+
+        var wasDefault = address.IsDefault == true;
+        var userId = address.UserId;
+
+        _db.Addresses.Remove(address);
+        await _db.SaveChangesAsync();
+
+        // keep one default address if the user still has any
+        if (wasDefault)
+        {
+            var next = await _db.Addresses.Where(a => a.UserId == userId).OrderBy(a => a.Id).FirstOrDefaultAsync();
+            if (next != null)
+            {
+                next.IsDefault = true;
+                await _db.SaveChangesAsync();
+            }
+        }
+
         return NoContent();
     }
 
-    private async Task ClearDefault(int userId)
+    private async Task ClearDefaultAsync(int userId, int? exceptId)
     {
-        var defaults = await db.Addresses.Where(a => a.UserId == userId && a.IsDefault == true).ToListAsync();
-        foreach (var d in defaults) d.IsDefault = false;
+        var others = await _db.Addresses
+            .Where(a => a.UserId == userId && a.IsDefault == true && (exceptId == null || a.Id != exceptId))
+            .ToListAsync();
+
+        foreach (var a in others) a.IsDefault = false;
     }
 }

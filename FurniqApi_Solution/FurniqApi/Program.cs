@@ -1,27 +1,37 @@
-using FurniqApi.Models;
 using Microsoft.EntityFrameworkCore;
 using Scalar.AspNetCore;
+using valami_01.Modells;
 
 var builder = WebApplication.CreateBuilder(args);
-
-var connectionString = builder.Configuration.GetConnectionString("Default");
-
-builder.Services.AddDbContext<FurniqContext>(options =>
-    options.UseMySql(connectionString, ServerVersion.Create(10, 4, 32, Pomelo.EntityFrameworkCore.MySql.Infrastructure.ServerType.MariaDb)));
 
 builder.Services.AddControllers();
 builder.Services.AddOpenApi();
 
-// Frontendhez (pl. külön futó webes felület) engedjük a kéréseket
-builder.Services.AddCors(o => o.AddDefaultPolicy(p => p.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod()));
+var connectionString = builder.Configuration.GetConnectionString("FurniqDb")
+    ?? throw new InvalidOperationException("Missing connection string 'FurniqDb' in appsettings.json");
+
+// The dump says MariaDB 10.4.32 (XAMPP). Change this if your server version is different.
+builder.Services.AddDbContext<FurniqContext>(options =>
+    options.UseMySql(connectionString, new MariaDbServerVersion(new Version(10, 4, 32))));
+
+// The frontend (React / Vue / plain HTML...) runs on another port, so CORS must be open.
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy("Frontend", policy => policy
+        .AllowAnyOrigin()
+        .AllowAnyHeader()
+        .AllowAnyMethod());
+});
 
 var app = builder.Build();
 
-app.MapOpenApi();
-app.MapScalarApiReference();   // Scalar felület: /scalar/v1
+if (app.Environment.IsDevelopment())
+{
+    app.MapOpenApi();
+    app.MapScalarApiReference();
+}
 
-app.UseCors();
-app.UseAuthorization();
+app.UseCors("Frontend");
 app.MapControllers();
 
 app.Run();

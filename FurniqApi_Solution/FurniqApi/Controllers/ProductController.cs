@@ -1,166 +1,166 @@
-using FurniqApi.Models.DTOs;
-using FurniqApi.Models;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using valami_01.Helpers;
+using valami_01.Modells;
+using valami_01.Modells.DTOs;
 
-namespace FurniqApi.Controllers;
+namespace valami_01.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
-public class ProductController(FurniqContext db) : ControllerBase
+public class ProductController : ControllerBase
 {
-    /// <summary>Szűrés, keresés, rendezés, lapozás egyben.</summary>
+    private readonly FurniqContext _db;
+
+    public ProductController(FurniqContext db) => _db = db;
+
+    /// <summary>
+    /// Product list for the shop. Query string: category, search, minPrice, maxPrice, inStockOnly,
+    /// includeInactive, sort (name | name_desc | price_asc | price_desc | newest | rating), page, pageSize.
+    /// </summary>
     [HttpGet]
-    public async Task<ActionResult<PagedResult<ProductListDto>>> GetAll([FromQuery] ProductQuery q)
-    {
-        var page = Math.Max(q.Page, 1);
-        var size = Math.Clamp(q.PageSize, 1, 100);
+    public async Task<ActionResult<PagedResult<ProductDto>>> GetAll([FromQuery] ProductQueryParams query)
+        => await ProductQueries.SearchAsync(_db, query);
 
-        var query = db.Products.AsNoTracking().AsQueryable();
-
-        if (q.OnlyActive == true) query = query.Where(p => p.Active == true);
-        if (!string.IsNullOrWhiteSpace(q.Search))
-            query = query.Where(p => p.Name.Contains(q.Search) || (p.Description != null && p.Description.Contains(q.Search)));
-        if (!string.IsNullOrWhiteSpace(q.Category)) query = query.Where(p => p.Category == q.Category);
-        if (q.MinPrice.HasValue) query = query.Where(p => p.Price >= q.MinPrice);
-        if (q.MaxPrice.HasValue) query = query.Where(p => p.Price <= q.MaxPrice);
-        if (q.InStock == true) query = query.Where(p => p.Stock > 0);
-        if (q.MinRating.HasValue) query = query.Where(p => p.Reviews.Average(r => (double?)r.Rating) >= q.MinRating);
-
-        query = (q.SortBy?.ToLowerInvariant(), q.Desc) switch
-        {
-            ("price", false) => query.OrderBy(p => p.Price),
-            ("price", true) => query.OrderByDescending(p => p.Price),
-            ("stock", false) => query.OrderBy(p => p.Stock),
-            ("stock", true) => query.OrderByDescending(p => p.Stock),
-            ("rating", false) => query.OrderBy(p => p.Reviews.Average(r => (double?)r.Rating)),
-            ("rating", true) => query.OrderByDescending(p => p.Reviews.Average(r => (double?)r.Rating)),
-            ("newest", _) => query.OrderByDescending(p => p.CreatedAt),
-            (_, true) => query.OrderByDescending(p => p.Name),
-            _ => query.OrderBy(p => p.Name)
-        };
-
-        var total = await query.CountAsync();
-        var items = await query.Skip((page - 1) * size).Take(size).Select(Projections.ProductList).ToListAsync();
-        return new PagedResult<ProductListDto>(items, page, size, total);
-    }
-
+    /// <summary>Product page: product + rating breakdown + latest reviews + related products.</summary>
     [HttpGet("{id:int}")]
     public async Task<ActionResult<ProductDetailDto>> GetById(int id)
     {
-        var p = await db.Products.AsNoTracking().Where(x => x.Id == id)
-            .Select(x => new
-            {
-                x.Id, x.Name, x.Description, x.Price, x.Stock, x.Category, x.ImageUrl, x.Active, x.CreatedAt,
-                Avg = x.Reviews.Average(r => (double?)r.Rating),
-                Cnt = x.Reviews.Count(),
-                Sold = x.Orders.Where(o => o.Status != "Cancelled").Sum(o => (int?)o.Quantity) ?? 0
-            }).FirstOrDefaultAsync();
-        if (p is null) return NotFound();
+        var product = await GetProductDtoAsync(id);
+        if (product == null) return NotFound(new { message = "Product not found." });
 
-        var latest = await db.Reviews.AsNoTracking().Where(r => r.ProductId == id)
-            .OrderByDescending(r => r.CreatedAt).Take(5).Select(Projections.Review).ToListAsync();
+        var reviews = await _db.Reviews.AsNoTracking()
+            .Where(r => r.ProductId == id)
+            .OrderByDescending(r => r.CreatedAt).ThenByDescending(r => r.Id)
+            .Take(10)
+            .ToReviewDto().ToListAsync();
 
-        return new ProductDetailDto(p.Id, p.Name, p.Description, p.Price, p.Stock, p.Category, p.ImageUrl, p.Active,
-            p.CreatedAt, p.Avg, p.Cnt, p.Sold, latest);
+        var related = await _db.Products.AsNoTracking()
+            .Where(p => p.Id != id && p.Active == true && p.Category == product.Category)
+            .OrderByDescending(p => p.Reviews.Count()).ThenBy(p => p.Name)
+            .Take(4)
+            .ToProductDto().ToListAsync();
+
+        return new ProductDetailDto
+        {
+            Product = product,
+            RatingBreakdown = await ProductQueries.RatingBreakdownAsync(_db, id),
+            Reviews = reviews,
+            RelatedProducts = related
+        };
     }
-
-    [HttpGet("{id:int}/reviews")]
-    public async Task<ActionResult<List<ReviewDto>>> GetReviews(int id) =>
-        await db.Reviews.AsNoTracking().Where(r => r.ProductId == id)
-            .OrderByDescending(r => r.CreatedAt).Select(Projections.Review).ToListAsync();
-
-    /// <summary>Kategóriánkénti összesítés.</summary>
-    [HttpGet("categories")]
-    public async Task<ActionResult<List<CategoryStatDto>>> Categories()
-    {
-        var rows = await db.Products.AsNoTracking().Where(p => p.Active == true)
-            .GroupBy(p => p.Category)
-            .OrderBy(g => g.Key)
-            .Select(g => new { g.Key, Count = g.Count(), Stock = g.Sum(p => p.Stock), Min = g.Min(p => p.Price), Max = g.Max(p => p.Price), Avg = g.Average(p => p.Price) })
-            .ToListAsync();
-        return rows.Select(r => new CategoryStatDto(r.Key, r.Count, r.Stock, r.Min, r.Max, r.Avg)).ToList();
-    }
-
-    [HttpGet("low-stock")]
-    public async Task<ActionResult<List<ProductListDto>>> LowStock([FromQuery] int threshold = 5) =>
-        await db.Products.AsNoTracking().Where(p => p.Active == true && p.Stock <= threshold)
-            .OrderBy(p => p.Stock).Select(Projections.ProductList).ToListAsync();
-
-    [HttpGet("top-rated")]
-    public async Task<ActionResult<List<ProductListDto>>> TopRated([FromQuery] int count = 5, [FromQuery] int minReviews = 1) =>
-        await db.Products.AsNoTracking().Where(p => p.Reviews.Count() >= minReviews)
-            .OrderByDescending(p => p.Reviews.Average(r => (double?)r.Rating))
-            .Take(Math.Clamp(count, 1, 50)).Select(Projections.ProductList).ToListAsync();
-
-    [HttpGet("best-sellers")]
-    public async Task<ActionResult<List<BestSellerDto>>> BestSellers([FromQuery] int count = 5)
-    {
-        var rows = await db.Products.AsNoTracking()
-            .Select(p => new
-            {
-                p.Id, p.Name,
-                Qty = p.Orders.Where(o => o.Status != "Cancelled").Sum(o => (int?)o.Quantity) ?? 0,
-                Revenue = p.Orders.Where(o => o.Status != "Cancelled").Sum(o => (decimal?)o.TotalPrice) ?? 0
-            })
-            .OrderByDescending(x => x.Qty).Take(Math.Clamp(count, 1, 50)).ToListAsync();
-        return rows.Select(r => new BestSellerDto(r.Id, r.Name, r.Qty, r.Revenue)).ToList();
-    }
-
-    [HttpGet("never-ordered")]
-    public async Task<ActionResult<List<ProductListDto>>> NeverOrdered() =>
-        await db.Products.AsNoTracking().Where(p => !p.Orders.Any()).Select(Projections.ProductList).ToListAsync();
-
-    [HttpGet("newest")]
-    public async Task<ActionResult<List<ProductListDto>>> Newest([FromQuery] int count = 5) =>
-        await db.Products.AsNoTracking().OrderByDescending(p => p.CreatedAt)
-            .Take(Math.Clamp(count, 1, 50)).Select(Projections.ProductList).ToListAsync();
 
     [HttpPost]
-    public async Task<ActionResult<ProductListDto>> Create(AddProductDto dto)
+    public async Task<ActionResult<ProductDto>> Create(AddProductDto dto)
     {
-        var p = new Product
+        var category = dto.Category?.Trim();
+        if (!string.IsNullOrEmpty(category) && !await _db.Categories.AnyAsync(c => c.Name == category))
+            return BadRequest(new { message = $"Unknown category '{category}'." });
+
+        var product = new Product
         {
-            Name = dto.Name, Description = dto.Description, Price = dto.Price, Stock = dto.Stock,
-            Category = dto.Category, ImageUrl = dto.ImageUrl, Active = true, CreatedAt = DateTime.Now
+            Name = dto.Name.Trim(),
+            Description = dto.Description?.Trim(),
+            Price = dto.Price,
+            Stock = dto.Stock,
+            Category = category,
+            ImageUrl = dto.ImageUrl?.Trim(),
+            Active = dto.Active,
+            CreatedAt = DateTime.Now
         };
-        db.Products.Add(p);
-        await db.SaveChangesAsync();
-        var result = await db.Products.AsNoTracking().Where(x => x.Id == p.Id).Select(Projections.ProductList).FirstAsync();
-        return CreatedAtAction(nameof(GetById), new { id = p.Id }, result);
+
+        _db.Products.Add(product);
+        await _db.SaveChangesAsync();
+
+        return CreatedAtAction(nameof(GetById), new { id = product.Id }, await GetProductDtoAsync(product.Id));
     }
 
     [HttpPut("{id:int}")]
-    public async Task<IActionResult> Update(int id, UpdateProductDto dto)
+    public async Task<ActionResult<ProductDto>> Update(int id, UpdateProductDto dto)
     {
-        var p = await db.Products.FindAsync(id);
-        if (p is null) return NotFound();
-        p.Name = dto.Name; p.Description = dto.Description; p.Price = dto.Price; p.Stock = dto.Stock;
-        p.Category = dto.Category; p.ImageUrl = dto.ImageUrl; p.Active = dto.Active;
-        await db.SaveChangesAsync();
-        return NoContent();
+        var product = await _db.Products.FindAsync(id);
+        if (product == null) return NotFound(new { message = "Product not found." });
+
+        if (dto.Category != null)
+        {
+            var category = dto.Category.Trim();
+            if (category.Length > 0 && !await _db.Categories.AnyAsync(c => c.Name == category))
+                return BadRequest(new { message = $"Unknown category '{category}'." });
+            product.Category = category.Length == 0 ? null : category;
+        }
+
+        if (dto.Name != null) product.Name = dto.Name.Trim();
+        if (dto.Description != null) product.Description = dto.Description.Trim();
+        if (dto.Price.HasValue) product.Price = dto.Price.Value;
+        if (dto.Stock.HasValue) product.Stock = dto.Stock.Value;
+        if (dto.ImageUrl != null) product.ImageUrl = dto.ImageUrl.Trim();
+        if (dto.Active.HasValue) product.Active = dto.Active.Value;
+
+        await _db.SaveChangesAsync();
+        return (await GetProductDtoAsync(id))!;
     }
 
-    /// <summary>Készletmódosítás (+ beszállítás / - kivét).</summary>
+    /// <summary>Sets the stock to an exact number (stock-taking).</summary>
     [HttpPut("{id:int}/stock")]
-    public async Task<ActionResult<object>> ChangeStock(int id, StockChangeDto dto)
+    public async Task<ActionResult<ProductDto>> SetStock(int id, UpdateStockDto dto)
     {
-        var p = await db.Products.FindAsync(id);
-        if (p is null) return NotFound();
-        if (p.Stock + dto.Delta < 0) return BadRequest(new { message = "A készlet nem mehet nulla alá." });
-        p.Stock += dto.Delta;
-        await db.SaveChangesAsync();
-        return new { p.Id, p.Name, p.Stock };
+        var product = await _db.Products.FindAsync(id);
+        if (product == null) return NotFound(new { message = "Product not found." });
+
+        product.Stock = dto.Stock;
+        await _db.SaveChangesAsync();
+        return (await GetProductDtoAsync(id))!;
     }
 
-    /// <summary>Lágy törlés: a termék inaktív lesz (a rendelések megmaradnak, a CASCADE miatt a végleges törlés elvinné őket).</summary>
-    [HttpDelete("{id:int}")]
-    public async Task<IActionResult> Deactivate(int id)
+    /// <summary>Adds / removes units: { "delta": 10 } or { "delta": -3 }.</summary>
+    [HttpPost("{id:int}/stock/adjust")]
+    public async Task<ActionResult<ProductDto>> AdjustStock(int id, AdjustStockDto dto)
     {
-        var p = await db.Products.FindAsync(id);
-        if (p is null) return NotFound();
-        p.Active = false;
-        await db.SaveChangesAsync();
-        return NoContent();
+        var product = await _db.Products.FindAsync(id);
+        if (product == null) return NotFound(new { message = "Product not found." });
+
+        var newStock = product.Stock + dto.Delta;
+        if (newStock < 0) return BadRequest(new { message = $"Stock can not go below 0 (current stock: {product.Stock})." });
+
+        product.Stock = newStock;
+        await _db.SaveChangesAsync();
+        return (await GetProductDtoAsync(id))!;
     }
+
+    /// <summary>Show / hide a product in the shop.</summary>
+    [HttpPut("{id:int}/active")]
+    public async Task<ActionResult<ProductDto>> SetActive(int id, SetActiveDto dto)
+    {
+        var product = await _db.Products.FindAsync(id);
+        if (product == null) return NotFound(new { message = "Product not found." });
+
+        product.Active = dto.Active;
+        await _db.SaveChangesAsync();
+        return (await GetProductDtoAsync(id))!;
+    }
+
+    /// <summary>
+    /// Products that were never ordered are deleted. If the product appears in orders it is only
+    /// deactivated, because deleting it would also delete the order history.
+    /// </summary>
+    [HttpDelete("{id:int}")]
+    public async Task<IActionResult> Delete(int id)
+    {
+        var product = await _db.Products.FindAsync(id);
+        if (product == null) return NotFound(new { message = "Product not found." });
+
+        if (await _db.Orders.AnyAsync(o => o.ProductId == id))
+        {
+            product.Active = false;
+            await _db.SaveChangesAsync();
+            return Ok(new { deleted = false, message = "The product is part of existing orders, so it was deactivated instead of deleted." });
+        }
+
+        _db.Products.Remove(product);
+        await _db.SaveChangesAsync();
+        return Ok(new { deleted = true, message = "Product deleted." });
+    }
+
+    private Task<ProductDto?> GetProductDtoAsync(int id) =>
+        _db.Products.AsNoTracking().Where(p => p.Id == id).ToProductDto().FirstOrDefaultAsync();
 }
