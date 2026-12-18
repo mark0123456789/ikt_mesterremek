@@ -149,6 +149,14 @@ public class TopCustomerDto
     public decimal TotalSpent { get; set; }
 }
 
+public class MonthlyRevenueDto
+{
+    public int Year { get; set; }
+    public int Month { get; set; }
+    public int OrderCount { get; set; }
+    public decimal Revenue { get; set; }
+}
+
 public class AbandonedCartDto
 {
     public int UserId { get; set; }

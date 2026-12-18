@@ -1,6 +1,5 @@
 using valami_01.Modells;
 using valami_01.Modells.DTOs;
-using valami_01.Data;
 
 namespace valami_01.Helpers;
 

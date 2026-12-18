@@ -1,8 +1,7 @@
-using FurniqApi.Models.DTOs;
-using FurniqApi.Models;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-
+using valami_01.Modells;
+using valami_01.Modells.DTOs;
 namespace FurniqApi.Controllers;
 
 /// <summary>A szobánkénti terméktáblák (bathroom, bedroom, hallway, kitchen, livingroom) egységes kezelése.</summary>
@@ -10,27 +9,36 @@ namespace FurniqApi.Controllers;
 [Route("api/rooms")]
 public class RoomController(FurniqContext db) : ControllerBase
 {
-    private static readonly string[] RoomNames = ["bathroom", "bedroom", "hallway", "kitchen", "livingroom"];
+    private static readonly string[] RoomNames = FurniqContext.RoomTables;
+    private readonly FurniqContext db = db;
 
-    private IQueryable<RoomItemDto>? Query(string room) => room.ToLowerInvariant() switch
+    private IQueryable<RoomItemDto>? Query(string room)
     {
-        "bathroom" => db.Bathroom.AsNoTracking().Select(Projections.RoomItem<Bathroom>("bathroom")),
-        "bedroom" => db.Bedroom.AsNoTracking().Select(Projections.RoomItem<Bedroom>("bedroom")),
-        "hallway" => db.Hallway.AsNoTracking().Select(Projections.RoomItem<Hallway>("hallway")),
-        "kitchen" => db.Kitchen.AsNoTracking().Select(Projections.RoomItem<Kitchen>("kitchen")),
-        "livingroom" => db.Livingroom.AsNoTracking().Select(Projections.RoomItem<Livingroom>("livingroom")),
-        _ => null
-    };
+        var key = NormalizeRoom(room);
+        if (key is null) return null;
 
-    private static Type? EntityType(string room) => room.ToLowerInvariant() switch
+        return db.RoomItems.AsNoTracking()
+            .Where(r => r.Room == key)
+            .Select(r => new RoomItemDto
+            {
+                Room = r.Room,
+                RoomName = key,
+                Id = r.Id,
+                Name = r.Name,
+                Description = r.Description,
+                Price = r.Price,
+                Stock = r.Stock,
+                ImageUrl = r.ImageUrl,
+                Active = r.Active ?? false
+            });
+    }
+
+    private static string? NormalizeRoom(string? room)
     {
-        "bathroom" => typeof(Bathroom),
-        "bedroom" => typeof(Bedroom),
-        "hallway" => typeof(Hallway),
-        "kitchen" => typeof(Kitchen),
-        "livingroom" => typeof(Livingroom),
-        _ => null
-    };
+        if (string.IsNullOrWhiteSpace(room)) return null;
+        var key = room.Trim().ToLowerInvariant().Replace('-', '_').Replace(' ', '_');
+        return RoomNames.Contains(key) ? key : null;
+    }
 
     [HttpGet]
     public ActionResult<string[]> GetRooms() => RoomNames;
@@ -95,54 +103,69 @@ public class RoomController(FurniqContext db) : ControllerBase
     [HttpPost("{room}")]
     public async Task<ActionResult<RoomItemDto>> Create(string room, AddRoomItemDto dto)
     {
-        var type = EntityType(room);
-        if (type is null) return NotFound(new { message = "Ismeretlen szoba." });
+        var key = NormalizeRoom(room);
+        if (key is null) return NotFound(new { message = "Ismeretlen szoba." });
 
-        var item = (RoomItem)Activator.CreateInstance(type)!;
-        Fill(item, dto);
-        db.Add(item);
-        await db.SaveChangesAsync();
-        return CreatedAtAction(nameof(GetOne), new { room = room.ToLowerInvariant(), id = item.Id },
-            new RoomItemDto(room.ToLowerInvariant(), item.Id, item.Name, item.Description, item.Price, item.Stock, item.ImageUrl, item.Active));
+        var insertSql = "INSERT INTO `" + key + "` (name, description, price, stock, image_url, active) VALUES ({0}, {1}, {2}, {3}, {4}, {5})";
+        await db.Database.ExecuteSqlRawAsync(insertSql, dto.Name, dto.Description, dto.Price, dto.Stock, dto.ImageUrl, dto.Active);
+
+        var item = await db.RoomItems.AsNoTracking()
+            .Where(r => r.Room == key && r.Name == dto.Name)
+            .OrderByDescending(r => r.Id)
+            .FirstAsync();
+
+        return CreatedAtAction(nameof(GetOne), new { room = key, id = item.Id },
+            new RoomItemDto
+            {
+                Room = item.Room,
+                RoomName = key,
+                Id = item.Id,
+                Name = item.Name,
+                Description = item.Description,
+                Price = item.Price,
+                Stock = item.Stock,
+                ImageUrl = item.ImageUrl,
+                Active = item.Active ?? false
+            });
     }
 
     [HttpPut("{room}/{id:int}")]
     public async Task<IActionResult> Update(string room, int id, UpdateRoomItemDto dto)
     {
-        var type = EntityType(room);
-        if (type is null) return NotFound(new { message = "Ismeretlen szoba." });
-        if (await db.FindAsync(type, id) is not RoomItem item) return NotFound();
-        Fill(item, dto);
-        await db.SaveChangesAsync();
+        var key = NormalizeRoom(room);
+        if (key is null) return NotFound(new { message = "Ismeretlen szoba." });
+        if (!await db.RoomItems.AsNoTracking().AnyAsync(r => r.Room == key && r.Id == id)) return NotFound();
+
+        var updateSql = "UPDATE `" + key + "` SET name = {0}, description = {1}, price = {2}, stock = {3}, image_url = {4}, active = {5} WHERE id = {6}";
+        await db.Database.ExecuteSqlRawAsync(updateSql, dto.Name, dto.Description, dto.Price, dto.Stock, dto.ImageUrl, dto.Active, id);
         return NoContent();
     }
 
     [HttpPut("{room}/{id:int}/stock")]
     public async Task<ActionResult<object>> ChangeStock(string room, int id, StockChangeDto dto)
     {
-        var type = EntityType(room);
-        if (type is null) return NotFound(new { message = "Ismeretlen szoba." });
-        if (await db.FindAsync(type, id) is not RoomItem item) return NotFound();
-        if (item.Stock + dto.Delta < 0) return BadRequest(new { message = "A készlet nem mehet nulla alá." });
-        item.Stock += dto.Delta;
-        await db.SaveChangesAsync();
-        return new { item.Id, item.Name, item.Stock };
+        var key = NormalizeRoom(room);
+        if (key is null) return NotFound(new { message = "Ismeretlen szoba." });
+
+        var item = await db.RoomItems.AsNoTracking().FirstOrDefaultAsync(r => r.Room == key && r.Id == id);
+        if (item is null) return NotFound();
+        var newStock = item.Stock + dto.Delta;
+        if (newStock < 0) return BadRequest(new { message = "A készlet nem mehet nulla alá." });
+
+        var stockSql = "UPDATE `" + key + "` SET stock = {0} WHERE id = {1}";
+        await db.Database.ExecuteSqlRawAsync(stockSql, newStock, id);
+        return new { item.Id, item.Name, Stock = newStock };
     }
 
     [HttpDelete("{room}/{id:int}")]
     public async Task<IActionResult> Delete(string room, int id)
     {
-        var type = EntityType(room);
-        if (type is null) return NotFound(new { message = "Ismeretlen szoba." });
-        if (await db.FindAsync(type, id) is not RoomItem item) return NotFound();
-        db.Remove(item);
-        await db.SaveChangesAsync();
-        return NoContent();
-    }
+        var key = NormalizeRoom(room);
+        if (key is null) return NotFound(new { message = "Ismeretlen szoba." });
+        if (!await db.RoomItems.AsNoTracking().AnyAsync(r => r.Room == key && r.Id == id)) return NotFound();
 
-    private static void Fill(RoomItem item, AddRoomItemDto dto)
-    {
-        item.Name = dto.Name; item.Description = dto.Description; item.Price = dto.Price;
-        item.Stock = dto.Stock; item.ImageUrl = dto.ImageUrl; item.Active = dto.Active;
+        var deleteSql = "DELETE FROM `" + key + "` WHERE id = {0}";
+        await db.Database.ExecuteSqlRawAsync(deleteSql, id);
+        return NoContent();
     }
 }

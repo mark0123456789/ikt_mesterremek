@@ -1,7 +1,7 @@
-using FurniqApi.Models;
-using FurniqApi.Models.DTOs;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using valami_01.Modells;
+using valami_01.Modells.DTOs;
 
 namespace FurniqApi.Controllers;
 
@@ -15,18 +15,20 @@ public class StatsController(FurniqContext db) : ControllerBase
     {
         var validOrders = db.Orders.AsNoTracking().Where(o => o.Status != "Cancelled");
 
-        return new DashboardDto(
-            Users: await db.Users.CountAsync(),
-            Products: await db.Products.CountAsync(),
-            ActiveProducts: await db.Products.CountAsync(p => p.Active == true),
-            Orders: await db.Orders.CountAsync(),
-            TotalRevenue: await validOrders.SumAsync(o => (decimal?)o.TotalPrice) ?? 0,
-            AvgOrderValue: await validOrders.AverageAsync(o => (decimal?)o.TotalPrice) ?? 0,
-            PendingOrders: await db.Orders.CountAsync(o => o.Status == "Processing"),
-            LowStockProducts: await db.Products.CountAsync(p => p.Active == true && p.Stock <= 5),
-            AvgRating: await db.Reviews.AverageAsync(r => (double?)r.Rating),
-            ReviewCount: await db.Reviews.CountAsync(),
-            OpenCarts: await db.Carts.Select(c => c.UserId).Distinct().CountAsync());
+        return new DashboardDto
+        {
+            TotalUsers = await db.Users.CountAsync(),
+            TotalProducts = await db.Products.CountAsync(),
+            ActiveProducts = await db.Products.CountAsync(p => p.Active == true),
+            LowStockProducts = await db.Products.CountAsync(p => p.Active == true && p.Stock <= 5),
+            OutOfStockProducts = await db.Products.CountAsync(p => p.Active == true && p.Stock == 0),
+            TotalOrders = await db.Orders.CountAsync(),
+            PendingOrders = await db.Orders.CountAsync(o => o.Status == "Processing"),
+            Revenue = await validOrders.SumAsync(o => (decimal?)o.TotalPrice) ?? 0,
+            AverageOrderValue = await validOrders.AverageAsync(o => (decimal?)o.TotalPrice) ?? 0,
+            ReviewCount = await db.Reviews.CountAsync(),
+            AverageRating = await db.Reviews.AverageAsync(r => (double?)r.Rating)
+        };
     }
 
     [HttpGet("orders-by-status")]
@@ -34,7 +36,12 @@ public class StatsController(FurniqContext db) : ControllerBase
     {
         var rows = await db.Orders.AsNoTracking().GroupBy(o => o.Status)
             .Select(g => new { g.Key, Count = g.Count(), Revenue = g.Sum(o => o.TotalPrice) }).ToListAsync();
-        return rows.Select(r => new StatusStatDto(r.Key, r.Count, r.Revenue)).OrderByDescending(r => r.OrderCount).ToList();
+        return rows.Select(r => new StatusStatDto
+        {
+            Status = r.Key,
+            OrderCount = r.Count,
+            Revenue = r.Revenue
+        }).OrderByDescending(r => r.OrderCount).ToList();
     }
 
     [HttpGet("orders-by-payment")]
@@ -42,7 +49,12 @@ public class StatsController(FurniqContext db) : ControllerBase
     {
         var rows = await db.Orders.AsNoTracking().GroupBy(o => o.PaymentMethod)
             .Select(g => new { g.Key, Count = g.Count(), Revenue = g.Sum(o => o.TotalPrice) }).ToListAsync();
-        return rows.Select(r => new MethodStatDto(r.Key, r.Count, r.Revenue)).ToList();
+        return rows.Select(r => new MethodStatDto
+        {
+            Method = r.Key,
+            OrderCount = r.Count,
+            Revenue = r.Revenue
+        }).ToList();
     }
 
     [HttpGet("orders-by-shipping")]
@@ -50,7 +62,12 @@ public class StatsController(FurniqContext db) : ControllerBase
     {
         var rows = await db.Orders.AsNoTracking().GroupBy(o => o.ShippingMethod)
             .Select(g => new { g.Key, Count = g.Count(), Revenue = g.Sum(o => o.TotalPrice) }).ToListAsync();
-        return rows.Select(r => new MethodStatDto(r.Key, r.Count, r.Revenue)).ToList();
+        return rows.Select(r => new MethodStatDto
+        {
+            Method = r.Key,
+            OrderCount = r.Count,
+            Revenue = r.Revenue
+        }).ToList();
     }
 
     /// <summary>Havi bevétel (lemondott rendelések nélkül).</summary>
@@ -63,7 +80,13 @@ public class StatsController(FurniqContext db) : ControllerBase
             .OrderBy(g => g.Key.Year).ThenBy(g => g.Key.Month)
             .Select(g => new { g.Key.Year, g.Key.Month, Count = g.Count(), Revenue = g.Sum(o => o.TotalPrice) })
             .ToListAsync();
-        return rows.Select(r => new MonthlyRevenueDto(r.Year, r.Month, r.Count, r.Revenue)).ToList();
+        return rows.Select(r => new MonthlyRevenueDto
+        {
+            Year = r.Year,
+            Month = r.Month,
+            OrderCount = r.Count,
+            Revenue = r.Revenue
+        }).ToList();
     }
 
     [HttpGet("top-customers")]
@@ -78,15 +101,22 @@ public class StatsController(FurniqContext db) : ControllerBase
             })
             .Where(x => x.Orders > 0)
             .OrderByDescending(x => x.Spent).Take(Math.Clamp(count, 1, 50)).ToListAsync();
-        return rows.Select(r => new TopCustomerDto(r.Id, r.Name, r.Email, r.Orders, r.Spent)).ToList();
+        return rows.Select(r => new TopCustomerDto
+        {
+            UserId = r.Id,
+            Name = r.Name,
+            Email = r.Email,
+            OrderCount = r.Orders,
+            TotalSpent = r.Spent
+        }).ToList();
     }
 
     /// <summary>Kosárban hagyott (még meg nem rendelt) termékek értéke felhasználónként.</summary>
     [HttpGet("abandoned-carts")]
     public async Task<ActionResult<object>> AbandonedCarts()
     {
-        var rows = await db.Carts.AsNoTracking()
-            .GroupBy(c => new { c.UserId, c.User!.Name })
+        var rows = await db.CartItems.AsNoTracking()
+            .GroupBy(c => new { c.UserId, c.User.Name })
             .Select(g => new
             {
                 g.Key.UserId, g.Key.Name,
@@ -94,7 +124,14 @@ public class StatsController(FurniqContext db) : ControllerBase
                 Value = g.Sum(c => c.Quantity * c.Product!.Price),
                 OldestItem = g.Min(c => c.AddedAt)
             }).ToListAsync();
-        return rows;
+        return rows.Select(r => new AbandonedCartDto
+        {
+            UserId = r.UserId,
+            UserName = r.Name,
+            ItemCount = r.Items,
+            Total = r.Value,
+            OldestItemAt = r.OldestItem
+        }).ToList();
     }
 
     /// <summary>Készletérték kategóriánként (ár × darabszám).</summary>
